@@ -1,0 +1,20 @@
+[package]
+name = "imperium-cli"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+imperium-core.workspace = true
+imperium-map.workspace = true
+imperium-pop.workspace = true
+imperium-economy.workspace = true
+imperium-ideas.workspace = true
+imperium-disease.workspace = true
+aether-vector.workspace = true
+aether-schedule.workspace = true
+slotmap.workspace = true
+smallvec.workspace = true
+rand.workspace = true
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

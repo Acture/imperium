@@ -1,0 +1,10 @@
+[package]
+name = "imperium-map"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+imperium-core.workspace = true
+slotmap.workspace = true
+smallvec.workspace = true
+serde.workspace = true

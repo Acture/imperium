@@ -1,0 +1,13 @@
+[package]
+name = "imperium-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+slotmap.workspace = true
+serde.workspace = true
+smallvec.workspace = true
+rand.workspace = true
+aether-ids.workspace = true
+aether-time.workspace = true
+aether-modifier.workspace = true

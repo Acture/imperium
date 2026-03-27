@@ -1,0 +1,15 @@
+[package]
+name = "imperium-ideas"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+imperium-core.workspace = true
+imperium-pop.workspace = true
+aether-vector.workspace = true
+serde.workspace = true
+smallvec.workspace = true
+rand.workspace = true
+
+[dev-dependencies]
+slotmap.workspace = true

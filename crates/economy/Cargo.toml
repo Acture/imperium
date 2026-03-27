@@ -1,0 +1,12 @@
+[package]
+name = "imperium-economy"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+imperium-core.workspace = true
+imperium-pop.workspace = true
+slotmap.workspace = true
+smallvec.workspace = true
+serde.workspace = true
+rand.workspace = true

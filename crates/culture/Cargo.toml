@@ -1,0 +1,13 @@
+[package]
+name = "imperium-culture"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+imperium-core.workspace = true
+imperium-pop.workspace = true
+aether-vector.workspace = true
+slotmap.workspace = true
+serde.workspace = true
+smallvec.workspace = true
+rand.workspace = true

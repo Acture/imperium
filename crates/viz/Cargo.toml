@@ -1,0 +1,17 @@
+[package]
+name = "imperium-viz"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+imperium-core.workspace = true
+imperium-map.workspace = true
+imperium-pop.workspace = true
+imperium-economy.workspace = true
+imperium-culture.workspace = true
+imperium-ideas.workspace = true
+imperium-disease.workspace = true
+slotmap.workspace = true
+rand.workspace = true
+eframe = "0.31"
+egui = "0.31"

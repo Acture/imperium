@@ -1,0 +1,34 @@
+[workspace]
+members = ["crates/*"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+slotmap = { version = "1", features = ["serde"] }
+smallvec = { version = "1", features = ["serde"] }
+rayon = "1"
+rand = "0.9"
+serde = { version = "1", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+clap = { version = "4", features = ["derive"] }
+
+# AetherEngine
+aether-ids = { path = "../AetherEngine/crates/ids" }
+aether-time = { path = "../AetherEngine/crates/time" }
+aether-modifier = { path = "../AetherEngine/crates/modifier" }
+aether-vector = { path = "../AetherEngine/crates/vector" }
+aether-schedule = { path = "../AetherEngine/crates/schedule" }
+aether-spread = { path = "../AetherEngine/crates/spread" }
+
+imperium-core = { path = "crates/core" }
+imperium-map = { path = "crates/map" }
+imperium-pop = { path = "crates/pop" }
+imperium-economy = { path = "crates/economy" }
+imperium-culture = { path = "crates/culture" }
+imperium-ideas = { path = "crates/ideas" }
+imperium-disease = { path = "crates/disease" }

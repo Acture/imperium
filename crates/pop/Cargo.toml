@@ -1,0 +1,10 @@
+[package]
+name = "imperium-pop"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+imperium-core.workspace = true
+slotmap.workspace = true
+serde.workspace = true
+rayon.workspace = true
