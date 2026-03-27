@@ -124,10 +124,10 @@ impl Army {
 			return 0;
 		}
 
-		// Resupply from local supply (scales with supply availability).
-		let resupply = local_supply * 0.1;
-		// Consumption proportional to army size (normalized so ~5000 troops balance at supply=1.0).
-		let consumption = (strength / 5000.0) * 0.1;
+		// Resupply from local supply. Higher supply = more food available.
+		let resupply = local_supply * 0.15;
+		// Consumption proportional to army size (normalized so ~10000 troops balance at supply=1.0).
+		let consumption = (strength / 10000.0) * 0.15;
 		self.supply_level = (self.supply_level + resupply - consumption).clamp(0.0, 1.0);
 
 		let mut casualties = 0u32;

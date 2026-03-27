@@ -6,11 +6,15 @@ use imperium_core::{
 	LocationId, Modifier, ModifierKind, ModifierOp, PolityId, ReligionId, SuccessionKind,
 	TimedModifier, TitleId, TitlePowers,
 };
+use imperium_core::army::{self, ArmyWorld};
 use imperium_core::authority::{AuthoritySystem, AuthorityType};
 use imperium_core::character::CharacterWorld;
 use imperium_core::event::{EventEngine, EventDef, Condition, Effect, EventContext};
+use imperium_core::front::FrontSystem;
 use imperium_core::religion::{Doctrine, ReligionWorld};
+use imperium_core::supply::SupplySystem;
 use imperium_core::network::{ChannelContext, OverlayNet};
+use std::collections::HashSet;
 use imperium_economy::{
 	Building, BuildingRequirement, BuildingWorld, CraftsmanshipWorld, EconomyWorld, GoodRegistry,
 	InputGroup, MerchantChannel, Recipe, RecipeRegistry, RecipeMasteryMap, RecipeSpreadConfig,
@@ -85,7 +89,12 @@ struct Phases {
 	recipe_spread: PhaseId,
 	idea_spread: PhaseId,
 	disease_monthly: PhaseId,
+	army_movement: PhaseId,
+	supply_consumption: PhaseId,
+	military_attrition: PhaseId,
 	event_evaluation: PhaseId,
+	front_detection: PhaseId,
+	supply_propagation: PhaseId,
 	character_aging: PhaseId,
 	authority_propagation: PhaseId,
 	overlay_rebuild: PhaseId,
@@ -120,8 +129,17 @@ fn build_scheduler() -> (PhaseScheduler, Phases) {
 	let modifier_expiry = s.register("modifier_expiry", MONTHLY, &[]);
 	let cache_recalc = s.register("cache_recalc", MONTHLY, &[overlay_rebuild, authority_propagation]);
 
-	// Daily: event evaluation (after all other daily phases).
-	let event_evaluation = s.register("event_evaluation", DAILY, &[disease_spread]);
+	// Military daily phases.
+	let army_movement = s.register("army_movement", DAILY, &[]);
+	let supply_consumption = s.register("supply_consumption", DAILY, &[army_movement]);
+	let military_attrition = s.register("military_attrition", DAILY, &[supply_consumption, disease_spread]);
+
+	// Daily: event evaluation (after all daily phases).
+	let event_evaluation = s.register("event_evaluation", DAILY, &[military_attrition]);
+
+	// Military monthly phases.
+	let front_detection = s.register("front_detection", MONTHLY, &[]);
+	let supply_propagation = s.register("supply_propagation", MONTHLY, &[]);
 
 	// Monthly: character aging.
 	let character_aging = s.register("character_aging", MONTHLY, &[]);
@@ -145,7 +163,12 @@ fn build_scheduler() -> (PhaseScheduler, Phases) {
 		recipe_spread,
 		idea_spread,
 		disease_monthly,
+		army_movement,
+		supply_consumption,
+		military_attrition,
 		event_evaluation,
+		front_detection,
+		supply_propagation,
 		character_aging,
 		authority_propagation,
 		overlay_rebuild,
@@ -215,6 +238,8 @@ struct GameState {
 	location_recipes: HashMap<LocationId, Vec<imperium_core::RecipeId>>,
 	/// Goods that pops need to survive.
 	pop_demand_goods: Vec<GoodId>,
+	/// Key good IDs for quick lookup.
+	grain_id: GoodId,
 	/// Merchant overlay network (rebuilt monthly).
 	merchant_net: OverlayNet,
 	/// Transport costs per edge (simplified).
@@ -230,6 +255,10 @@ struct GameState {
 	disease_engine: DiseaseEngine,
 	/// Control authority propagation.
 	authority: AuthoritySystem,
+	/// Military.
+	army_world: ArmyWorld,
+	supply: SupplySystem,
+	fronts: FrontSystem,
 	/// Character management.
 	characters: CharacterWorld,
 	/// Event engine.
@@ -243,21 +272,21 @@ struct GameState {
 
 impl GameState {
 	fn tick(&mut self) {
-		// Run daily phases in dependency order.
-		let daily_layers = self.scheduler.resolve(DAILY);
-		for layer in &daily_layers {
-			for &phase in layer {
-				self.run_phase(phase);
-			}
-		}
-
-		// Run monthly phases on month tick.
+		// Monthly phases run FIRST on month ticks (setup before daily processing).
 		if self.date.is_month_tick() {
 			let monthly_layers = self.scheduler.resolve(MONTHLY);
 			for layer in &monthly_layers {
 				for &phase in layer {
 					self.run_phase(phase);
 				}
+			}
+		}
+
+		// Run daily phases in dependency order.
+		let daily_layers = self.scheduler.resolve(DAILY);
+		for layer in &daily_layers {
+			for &phase in layer {
+				self.run_phase(phase);
 			}
 		}
 
@@ -363,6 +392,74 @@ impl GameState {
 					let dead = (self.pops.size[i] as f32 * death_fraction).round() as u32;
 					self.pops.size[i] = self.pops.size[i].saturating_sub(dead);
 				}
+			}
+		} else if phase == p.army_movement {
+			self.army_world.daily_movement();
+			let destroyed = self.army_world.remove_destroyed();
+			for (_, name) in &destroyed {
+				info!("  Army destroyed: {}", name);
+			}
+		} else if phase == p.supply_consumption {
+			for (_, army_unit) in &mut self.army_world.armies {
+				let local_supply = self.supply.get(army_unit.location);
+				let terrain_name = self.world.geo.locations.get(army_unit.location)
+					.map(|l| format!("{:?}", l.terrain))
+					.unwrap_or_default();
+				let attrition = army::terrain_attrition(&terrain_name);
+				let casualties = army_unit.daily_supply_and_attrition(local_supply, attrition);
+				if casualties > 10 {
+					info!("  {} lost {} to attrition (supply={:.0}%)",
+						army_unit.name, casualties, army_unit.supply_level * 100.0);
+				}
+			}
+		} else if phase == p.military_attrition {
+			// Combined with supply_consumption above for now.
+		} else if phase == p.front_detection {
+			self.fronts.detect_fronts(
+				&self.army_world,
+				&self.world.geo.adjacency,
+				&|loc| self.world.geo.locations.get(loc).and_then(|l| l.owner),
+			);
+		} else if phase == p.supply_propagation {
+			// Propagate supply for each polity.
+			let polity_ids: Vec<PolityId> = self.governance.polities.keys().collect();
+			let gid = self.grain_id;
+			for polity_id in polity_ids {
+				let owned = self.world.geo.locations_owned_by(polity_id);
+				let controlled: HashSet<LocationId> = owned.iter().copied().collect();
+				let grain_sources: Vec<(LocationId, f32)> = owned.iter()
+					.filter_map(|&loc| {
+						self.base_production.get(&loc).and_then(|goods| {
+							for &(g, amount) in goods {
+								if g == gid {
+									return Some((loc, amount));
+								}
+							}
+							None
+						})
+					})
+					.collect();
+				self.supply.monthly_propagate(
+					&grain_sources,
+					&controlled,
+					&self.world.geo.adjacency,
+					&|loc| {
+						self.world.geo.locations.get(loc)
+							.map(|l| match l.terrain {
+								Terrain::Plains => "Plains",
+								Terrain::Hills => "Hills",
+								Terrain::Mountains => "Mountains",
+								Terrain::Forest => "Forest",
+								Terrain::Desert => "Desert",
+								Terrain::Marsh => "Marsh",
+								Terrain::Jungle => "Jungle",
+								Terrain::Arctic => "Arctic",
+								Terrain::Coast => "Coast",
+								Terrain::Ocean => "Ocean",
+							})
+							.unwrap_or("Plains")
+					},
+				);
 			}
 		} else if phase == p.event_evaluation {
 			let ctx = GameEventContext {
@@ -574,6 +671,12 @@ impl GameState {
 
 					self.governance.titles.remove(hebei_id);
 
+					// Spawn rebel army.
+					if let Some(&loc) = self.world.geo.locations_owned_by(yan_id).first() {
+						self.army_world.create_army("Rebel Army (叛军)", yan_id, loc, 10000, 1000);
+						info!("  Rebel army (11000) raised!");
+					}
+
 					self.polity_states.insert(
 						yan_id,
 						PolityState {
@@ -689,6 +792,21 @@ impl GameState {
 				"  Trade: {} shipments in transit, {:.1} goods moving",
 				shipments, in_transit
 			);
+		}
+
+		// Military stats.
+		for (polity_id, polity) in &self.governance.polities {
+			let armies = self.army_world.armies_of(polity_id);
+			if !armies.is_empty() {
+				let total = self.army_world.total_strength_of(polity_id);
+				info!("  {} military: {} armies, {} troops", polity.tag, armies.len(), total);
+			}
+		}
+		// Front stats.
+		for front in &self.fronts.fronts {
+			let a_name = self.governance.polities.get(front.side_a).map(|p| p.tag.as_str()).unwrap_or("?");
+			let b_name = self.governance.polities.get(front.side_b).map(|p| p.tag.as_str()).unwrap_or("?");
+			info!("  Front: {} vs {} ({} segments)", a_name, b_name, front.segments.len());
 		}
 
 		// Authority stats (secular).
@@ -1109,6 +1227,20 @@ fn build_demo() -> GameState {
 	// Initialize authority system.
 	let authority = AuthoritySystem::new();
 
+	// Initialize military.
+	let mut army_world = ArmyWorld::new();
+	let supply = SupplySystem::new();
+	let fronts = FrontSystem::new();
+
+	// Tang Imperial Guard at Chang'an.
+	let tang_army = army_world.create_army(
+		"Imperial Guard (禁军)", tang_id, tang_locs[0], 8000, 2000,
+	);
+	// France standing army at Paris.
+	let _fra_army = army_world.create_army(
+		"Armée Royale", france_id, fra_locs[0], 5000, 1000,
+	);
+
 	// Initialize character system.
 	let mut characters = CharacterWorld::new();
 	let capetian = characters.create_dynasty("Capetian");
@@ -1270,10 +1402,14 @@ fn build_demo() -> GameState {
 		transport_costs,
 		transit_times,
 		polity_states,
+		grain_id: std_goods.grain,
 		recipe_mastery,
 		idea_engine,
 		disease_engine,
 		authority,
+		army_world,
+		supply,
+		fronts,
 		characters,
 		events,
 		religions,
