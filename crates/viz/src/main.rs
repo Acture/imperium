@@ -595,8 +595,8 @@ impl ImperiumApp {
 
 							// Authority (blue gradient).
 							if self.layers.ideas {
-								let from_auth = self.state.authority.get(loc);
-								let to_auth = self.state.authority.get(neighbor);
+								let from_auth = self.state.authority.get(loc, imperium_core::authority::AuthorityType::Secular);
+								let to_auth = self.state.authority.get(neighbor, imperium_core::authority::AuthorityType::Secular);
 								let avg = (from_auth + to_auth) * 0.5;
 								if avg > 0.1 {
 									let alpha = (avg * 150.0) as u8;

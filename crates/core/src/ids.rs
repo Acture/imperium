@@ -19,4 +19,5 @@ new_key_type! {
 	pub struct ArmyId;
 	pub struct RecipeId;
 	pub struct DiseaseId;
+	pub struct DynastyId;
 }

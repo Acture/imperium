@@ -6,7 +6,18 @@ use smallvec::SmallVec;
 
 use crate::ids::LocationId;
 
-/// Wrapper for f32 to use in BinaryHeap (max-heap by authority).
+/// Types of authority that can coexist at a location.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AuthorityType {
+	/// Secular administrative control (from polity capital).
+	Secular,
+	/// Religious authority (from religion head's seat).
+	Religious,
+	/// Military control (from garrison/command centers).
+	Military,
+}
+
+/// Wrapper for BinaryHeap ordering.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct AuthEntry {
 	authority: f32,
@@ -29,15 +40,18 @@ impl Ord for AuthEntry {
 	}
 }
 
-/// Tracks per-location control authority for all polities.
+/// Tracks per-(location, authority_type) control values.
 ///
-/// Authority propagates from each polity's capital outward along the
-/// adjacency graph, decaying at each edge based on governance type,
-/// infrastructure, and cultural distance.
+/// Multiple authority types coexist at each location:
+/// - Secular: from polity capital, decay by governance type
+/// - Religious: from religion head's seat, decay by doctrine distance
+/// - Military: from garrison locations, decay by supply lines
+///
+/// Conflict between authority types drives events (investiture controversy,
+/// military coups, theocratic independence).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AuthoritySystem {
-	/// Per-location control authority 0.0–1.0.
-	pub authority: HashMap<LocationId, f32>,
+	pub authority: HashMap<(LocationId, AuthorityType), f32>,
 }
 
 impl AuthoritySystem {
@@ -45,67 +59,68 @@ impl AuthoritySystem {
 		Self::default()
 	}
 
-	/// Get control authority at a location (0.0 if unknown).
-	pub fn get(&self, loc: LocationId) -> f32 {
-		self.authority.get(&loc).copied().unwrap_or(0.0)
+	/// Get authority of a specific type at a location (0.0 if unknown).
+	pub fn get(&self, loc: LocationId, auth_type: AuthorityType) -> f32 {
+		self.authority.get(&(loc, auth_type)).copied().unwrap_or(0.0)
 	}
 
-	/// Monthly: recompute control authority from capital outward.
+	/// Get the dominant authority type at a location.
+	pub fn dominant_type(&self, loc: LocationId) -> Option<AuthorityType> {
+		[AuthorityType::Secular, AuthorityType::Religious, AuthorityType::Military]
+			.into_iter()
+			.max_by(|a, b| {
+				self.get(loc, *a)
+					.partial_cmp(&self.get(loc, *b))
+					.unwrap_or(Ordering::Equal)
+			})
+			.filter(|t| self.get(loc, *t) > 0.0)
+	}
+
+	/// Monthly: propagate a specific authority type from source outward.
 	///
-	/// Uses Dijkstra-like max-product-path algorithm:
-	/// each location's authority = max over all paths from capital of
-	/// the product of decay factors along the path.
-	///
-	/// `capital`: source location (authority = 1.0).
-	/// `owned_locations`: all locations this polity owns.
-	/// `adjacency`: geographic adjacency graph.
-	/// `decay_fn(from, to)`: returns 0.0–1.0 decay factor for this edge.
-	///   Higher = better control transmission. Depends on governance type,
-	///   infrastructure, cultural distance, etc.
+	/// Uses max-product-path (Dijkstra-like) algorithm.
 	pub fn monthly_propagate(
 		&mut self,
-		capital: LocationId,
-		owned_locations: &[LocationId],
+		auth_type: AuthorityType,
+		source: LocationId,
+		locations: &[LocationId],
 		adjacency: &HashMap<LocationId, SmallVec<[LocationId; 6]>>,
 		decay_fn: &dyn Fn(LocationId, LocationId) -> f32,
 	) {
-		let owned_set: HashSet<LocationId> = owned_locations.iter().copied().collect();
+		let loc_set: HashSet<LocationId> = locations.iter().copied().collect();
 
-		// Reset all owned locations to 0.
-		for &loc in owned_locations {
-			self.authority.insert(loc, 0.0);
+		// Reset this authority type for all given locations.
+		for &loc in locations {
+			self.authority.insert((loc, auth_type), 0.0);
 		}
 
-		// Capital always has full authority.
-		if !owned_set.contains(&capital) {
+		if !loc_set.contains(&source) {
 			return;
 		}
-		self.authority.insert(capital, 1.0);
+		self.authority.insert((source, auth_type), 1.0);
 
-		// Max-product-path via priority queue (highest authority first).
 		let mut heap = BinaryHeap::new();
 		heap.push(AuthEntry {
 			authority: 1.0,
-			loc: capital,
+			loc: source,
 		});
 
 		while let Some(entry) = heap.pop() {
-			// Skip if we already found a better path.
-			if entry.authority < self.get(entry.loc) {
+			if entry.authority < self.get(entry.loc, auth_type) {
 				continue;
 			}
 
 			if let Some(neighbors) = adjacency.get(&entry.loc) {
 				for &neighbor in neighbors {
-					if !owned_set.contains(&neighbor) {
+					if !loc_set.contains(&neighbor) {
 						continue;
 					}
 
 					let decay = decay_fn(entry.loc, neighbor);
 					let new_auth = entry.authority * decay;
 
-					if new_auth > self.get(neighbor) {
-						self.authority.insert(neighbor, new_auth);
+					if new_auth > self.get(neighbor, auth_type) {
+						self.authority.insert((neighbor, auth_type), new_auth);
 						heap.push(AuthEntry {
 							authority: new_auth,
 							loc: neighbor,
@@ -131,8 +146,8 @@ mod tests {
 		let mut auth = AuthoritySystem::new();
 		let adj = HashMap::new();
 
-		auth.monthly_propagate(capital, &[capital], &adj, &|_, _| 0.9);
-		assert!((auth.get(capital) - 1.0).abs() < 0.001);
+		auth.monthly_propagate(AuthorityType::Secular, capital, &[capital], &adj, &|_, _| 0.9);
+		assert!((auth.get(capital, AuthorityType::Secular) - 1.0).abs() < 0.001);
 	}
 
 	#[test]
@@ -148,16 +163,15 @@ mod tests {
 		adj.insert(c, smallvec![b]);
 
 		let mut auth = AuthoritySystem::new();
-		auth.monthly_propagate(a, &[a, b, c], &adj, &|_, _| 0.8);
+		auth.monthly_propagate(AuthorityType::Secular, a, &[a, b, c], &adj, &|_, _| 0.8);
 
-		assert!((auth.get(a) - 1.0).abs() < 0.001);
-		assert!((auth.get(b) - 0.8).abs() < 0.001);
-		assert!((auth.get(c) - 0.64).abs() < 0.001); // 0.8 × 0.8
+		assert!((auth.get(a, AuthorityType::Secular) - 1.0).abs() < 0.001);
+		assert!((auth.get(b, AuthorityType::Secular) - 0.8).abs() < 0.001);
+		assert!((auth.get(c, AuthorityType::Secular) - 0.64).abs() < 0.001);
 	}
 
 	#[test]
 	fn best_path_wins() {
-		// Diamond: A→B→D and A→C→D, with different decay factors.
 		let mut locs: SlotMap<LocationId, ()> = SlotMap::with_key();
 		let a = locs.insert(());
 		let b = locs.insert(());
@@ -171,8 +185,7 @@ mod tests {
 		adj.insert(d, smallvec![b, c]);
 
 		let mut auth = AuthoritySystem::new();
-		// B path: 0.9 × 0.9 = 0.81. C path: 0.5 × 0.5 = 0.25.
-		auth.monthly_propagate(a, &[a, b, c, d], &adj, &|from, to| {
+		auth.monthly_propagate(AuthorityType::Secular, a, &[a, b, c, d], &adj, &|from, to| {
 			if (from == b && to == d) || (from == a && to == b) {
 				0.9
 			} else {
@@ -180,7 +193,7 @@ mod tests {
 			}
 		});
 
-		assert!(auth.get(d) > 0.8, "should take best path: {}", auth.get(d));
+		assert!(auth.get(d, AuthorityType::Secular) > 0.8);
 	}
 
 	#[test]
@@ -196,11 +209,40 @@ mod tests {
 		adj.insert(foreign, smallvec![a]);
 
 		let mut auth = AuthoritySystem::new();
-		// Only a and b are owned.
-		auth.monthly_propagate(a, &[a, b], &adj, &|_, _| 0.9);
+		auth.monthly_propagate(AuthorityType::Secular, a, &[a, b], &adj, &|_, _| 0.9);
 
-		assert!((auth.get(a) - 1.0).abs() < 0.001);
-		assert!((auth.get(b) - 0.9).abs() < 0.001);
-		assert!((auth.get(foreign) - 0.0).abs() < 0.001);
+		assert!((auth.get(a, AuthorityType::Secular) - 1.0).abs() < 0.001);
+		assert!((auth.get(b, AuthorityType::Secular) - 0.9).abs() < 0.001);
+		assert!((auth.get(foreign, AuthorityType::Secular) - 0.0).abs() < 0.001);
+	}
+
+	#[test]
+	fn multiple_authority_types_coexist() {
+		let mut locs: SlotMap<LocationId, ()> = SlotMap::with_key();
+		let a = locs.insert(());
+		let b = locs.insert(());
+
+		let mut adj: HashMap<LocationId, SmallVec<[LocationId; 6]>> = HashMap::new();
+		adj.insert(a, smallvec![b]);
+		adj.insert(b, smallvec![a]);
+
+		let mut auth = AuthoritySystem::new();
+
+		// Secular from a (strong)
+		auth.monthly_propagate(AuthorityType::Secular, a, &[a, b], &adj, &|_, _| 0.9);
+		// Religious from b (weaker)
+		auth.monthly_propagate(AuthorityType::Religious, b, &[a, b], &adj, &|_, _| 0.7);
+
+		// At location a: secular=1.0, religious=0.7
+		assert!((auth.get(a, AuthorityType::Secular) - 1.0).abs() < 0.001);
+		assert!((auth.get(a, AuthorityType::Religious) - 0.7).abs() < 0.001);
+
+		// At location b: secular=0.9, religious=1.0
+		assert!((auth.get(b, AuthorityType::Secular) - 0.9).abs() < 0.001);
+		assert!((auth.get(b, AuthorityType::Religious) - 1.0).abs() < 0.001);
+
+		// Dominant type
+		assert_eq!(auth.dominant_type(a), Some(AuthorityType::Secular));
+		assert_eq!(auth.dominant_type(b), Some(AuthorityType::Religious));
 	}
 }

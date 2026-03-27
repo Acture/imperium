@@ -6,7 +6,7 @@ use imperium_core::{
 	Modifier, ModifierKind, ModifierOp, PolityId, SuccessionKind, TimedModifier, TitleId,
 	TitlePowers,
 };
-use imperium_core::authority::AuthoritySystem;
+use imperium_core::authority::{AuthoritySystem, AuthorityType};
 use imperium_core::network::{ChannelContext, OverlayNet};
 use imperium_economy::{
 	Building, BuildingRequirement, BuildingWorld, CraftsmanshipWorld, EconomyWorld, GoodRegistry,
@@ -375,17 +375,17 @@ impl GameState {
 		} else if phase == p.disease_monthly {
 			self.disease_engine.monthly_immunity_decay();
 		} else if phase == p.authority_propagation {
-			// Propagate control authority from each polity's capital.
+			// Propagate secular authority from each polity's capital.
 			for (polity_id, polity) in &self.governance.polities {
 				if let Some(capital) = polity.capital {
 					let owned = self.world.geo.locations_owned_by(polity_id);
 					let gov_kind = polity.government;
 					self.authority.monthly_propagate(
+						AuthorityType::Secular,
 						capital,
 						&owned,
 						&self.world.geo.adjacency,
 						&|_from, _to| {
-							// Decay factor based on governance type.
 							match gov_kind {
 								GovernanceKind::Bureaucratic => 0.92,
 								GovernanceKind::Feudal => 0.75,
@@ -498,19 +498,19 @@ impl GameState {
 			);
 		}
 
-		// Authority stats.
+		// Authority stats (secular).
 		for (polity_id, polity) in &self.governance.polities {
 			if polity.capital.is_some() {
 				let locs = self.world.geo.locations_owned_by(polity_id);
 				let min_auth = locs.iter()
-					.map(|&l| self.authority.get(l))
+					.map(|&l| self.authority.get(l, AuthorityType::Secular))
 					.fold(1.0f32, f32::min);
 				let avg_auth: f32 = if locs.is_empty() { 0.0 } else {
-					locs.iter().map(|&l| self.authority.get(l)).sum::<f32>() / locs.len() as f32
+					locs.iter().map(|&l| self.authority.get(l, AuthorityType::Secular)).sum::<f32>() / locs.len() as f32
 				};
 				if avg_auth > 0.01 {
 					info!(
-						"  {} authority: avg={:.0}%, min={:.0}%",
+						"  {} secular authority: avg={:.0}%, min={:.0}%",
 						polity.tag, avg_auth * 100.0, min_auth * 100.0
 					);
 				}
