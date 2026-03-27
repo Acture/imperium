@@ -2,11 +2,14 @@ use std::collections::HashMap;
 
 use clap::Parser;
 use imperium_core::{
-	AdminNodeId, GameDate, GoodId, GovernanceKind, GovernanceWorld, HeredityLaw, LocationId,
-	Modifier, ModifierKind, ModifierOp, PolityId, SuccessionKind, TimedModifier, TitleId,
-	TitlePowers,
+	AdminNodeId, CharacterId, GameDate, GoodId, GovernanceKind, GovernanceWorld, HeredityLaw,
+	LocationId, Modifier, ModifierKind, ModifierOp, PolityId, ReligionId, SuccessionKind,
+	TimedModifier, TitleId, TitlePowers,
 };
 use imperium_core::authority::{AuthoritySystem, AuthorityType};
+use imperium_core::character::CharacterWorld;
+use imperium_core::event::{EventEngine, EventDef, Condition, Effect, EventContext};
+use imperium_core::religion::{Doctrine, ReligionWorld};
 use imperium_core::network::{ChannelContext, OverlayNet};
 use imperium_economy::{
 	Building, BuildingRequirement, BuildingWorld, CraftsmanshipWorld, EconomyWorld, GoodRegistry,
@@ -82,6 +85,8 @@ struct Phases {
 	recipe_spread: PhaseId,
 	idea_spread: PhaseId,
 	disease_monthly: PhaseId,
+	event_evaluation: PhaseId,
+	character_aging: PhaseId,
 	authority_propagation: PhaseId,
 	overlay_rebuild: PhaseId,
 	modifier_expiry: PhaseId,
@@ -115,6 +120,12 @@ fn build_scheduler() -> (PhaseScheduler, Phases) {
 	let modifier_expiry = s.register("modifier_expiry", MONTHLY, &[]);
 	let cache_recalc = s.register("cache_recalc", MONTHLY, &[overlay_rebuild, authority_propagation]);
 
+	// Daily: event evaluation (after all other daily phases).
+	let event_evaluation = s.register("event_evaluation", DAILY, &[disease_spread]);
+
+	// Monthly: character aging.
+	let character_aging = s.register("character_aging", MONTHLY, &[]);
+
 	// Yearly.
 	let yearly_summary = s.register("yearly_summary", YEARLY, &[]);
 
@@ -134,6 +145,8 @@ fn build_scheduler() -> (PhaseScheduler, Phases) {
 		recipe_spread,
 		idea_spread,
 		disease_monthly,
+		event_evaluation,
+		character_aging,
 		authority_propagation,
 		overlay_rebuild,
 		modifier_expiry,
@@ -142,6 +155,46 @@ fn build_scheduler() -> (PhaseScheduler, Phases) {
 	};
 
 	(s, phases)
+}
+
+/// EventContext implementation for condition evaluation.
+struct GameEventContext<'a> {
+	date: &'a GameDate,
+	pops: &'a PopStorage,
+	authority: &'a AuthoritySystem,
+	governance: &'a GovernanceWorld,
+}
+
+impl EventContext for GameEventContext<'_> {
+	fn date(&self) -> &GameDate { self.date }
+
+	fn militancy_at(&self, loc: LocationId) -> f32 {
+		self.pops.pops_at(loc).iter()
+			.map(|&imperium_pop::PopIdx(i)| self.pops.militancy[i as usize])
+			.sum::<f32>()
+			/ self.pops.pops_at(loc).len().max(1) as f32
+	}
+
+	fn population_at(&self, loc: LocationId) -> u64 {
+		self.pops.population_at(loc)
+	}
+
+	fn authority_at(&self, loc: LocationId) -> f32 {
+		self.authority.get(loc, AuthorityType::Secular)
+	}
+
+	fn governance_of(&self, title: TitleId) -> Option<GovernanceKind> {
+		self.governance.titles.get(title).map(|t| t.governance)
+	}
+
+	fn title_holder(&self, title: TitleId) -> Option<CharacterId> {
+		self.governance.titles.get(title).and_then(|t| t.holder)
+	}
+
+	fn infection_at(&self, _loc: LocationId) -> f32 { 0.0 } // TODO: wire disease
+	fn idea_dimension_at(&self, _loc: LocationId, _dim: usize) -> f32 { 0.0 } // TODO: wire ideas
+	fn religion_at(&self, _loc: LocationId) -> Option<ReligionId> { None } // TODO: wire religion
+	fn evaluate_custom(&self, _name: &str) -> bool { false }
 }
 
 /// Top-level game state.
@@ -177,6 +230,12 @@ struct GameState {
 	disease_engine: DiseaseEngine,
 	/// Control authority propagation.
 	authority: AuthoritySystem,
+	/// Character management.
+	characters: CharacterWorld,
+	/// Event engine.
+	events: EventEngine,
+	/// Religion system.
+	religions: ReligionWorld,
 	/// Phase scheduler.
 	scheduler: PhaseScheduler,
 	phases: Phases,
@@ -305,6 +364,27 @@ impl GameState {
 					self.pops.size[i] = self.pops.size[i].saturating_sub(dead);
 				}
 			}
+		} else if phase == p.event_evaluation {
+			let ctx = GameEventContext {
+				date: &self.date,
+				pops: &self.pops,
+				authority: &self.authority,
+				governance: &self.governance,
+			};
+			let triggered = self.events.evaluate(&ctx);
+			for (event_id, effects) in triggered {
+				let name = self.events.definitions.get(event_id)
+					.map(|d| d.name.as_str())
+					.unwrap_or("?");
+				info!("");
+				info!("══ EVENT: {} ══", name);
+				for effect in &effects {
+					self.apply_effect(effect);
+				}
+				info!("");
+			}
+		} else if phase == p.character_aging {
+			self.characters.monthly_age();
 		} else if phase == p.tax_collection {
 			self.economy.monthly_collect_taxes(&self.pops);
 		} else if phase == p.pop_growth {
@@ -413,6 +493,119 @@ impl GameState {
 			self.world.recalculate_caches();
 		} else if phase == p.yearly_summary {
 			self.log_yearly_summary();
+		}
+	}
+
+	fn apply_effect(&mut self, effect: &Effect) {
+		match effect {
+			Effect::LogMessage(msg) => info!("  {}", msg),
+			Effect::Custom(name) => self.apply_custom_effect(name),
+			Effect::Sequence(effects) => {
+				for e in effects {
+					self.apply_effect(e);
+				}
+			}
+			Effect::ChangeMilitancy { location, delta } => {
+				let indices: Vec<u32> = self.pops.pops_at(*location).iter().map(|p| p.0).collect();
+				for i in indices {
+					self.pops.militancy[i as usize] = (self.pops.militancy[i as usize] + delta).clamp(0.0, 1.0);
+				}
+			}
+			Effect::AddPolityModifier { polity, modifier } => {
+				if let Some(state) = self.polity_states.get_mut(polity) {
+					state.modifiers.push(modifier.clone());
+				}
+			}
+			_ => {
+				info!("  [unhandled effect]");
+			}
+		}
+	}
+
+	fn apply_custom_effect(&mut self, name: &str) {
+		match name {
+			"an_lushan_rebellion" => {
+				let hebei_office = self
+					.governance
+					.titles
+					.iter()
+					.find(|(_, o)| o.name == "Jiedushi of Hebei")
+					.map(|(id, _)| id);
+
+				if let Some(hebei_id) = hebei_office {
+					let old_polity = self.governance.titles[hebei_id].polity;
+
+					let (yan_id, yan_emperor) = self.governance.create_polity(
+						"Great Yan",
+						"YAN",
+						"Emperor of Yan",
+						GovernanceKind::MilitaryGovernor,
+						SuccessionKind::Conquest,
+						self.governance.titles[hebei_id].holder,
+					);
+
+					let sub_offices: Vec<_> = self.governance.titles[hebei_id].vassals.clone();
+					for sub in sub_offices {
+						self.governance.transfer_vassalage(sub, yan_emperor);
+					}
+
+					let tang_sovereign = self.governance.polities[old_polity].sovereign_title;
+					if let Some(tang) = self.governance.titles.get_mut(tang_sovereign) {
+						tang.vassals.retain(|&v| v != hebei_id);
+					}
+
+					let hebei_circuit = self
+						.governance
+						.titles
+						.get(hebei_id)
+						.map(|o| o.jurisdiction.clone())
+						.unwrap_or_default();
+
+					if let Some(tang_admin) = self.world.admin.get(old_polity) {
+						let mut locs_to_transfer = Vec::new();
+						for &node_id in &hebei_circuit {
+							collect_locations(tang_admin, node_id, &mut locs_to_transfer);
+						}
+						for &loc in &locs_to_transfer {
+							self.world.geo.transfer_ownership(loc, yan_id);
+						}
+						info!("  {} locations transferred to Great Yan", locs_to_transfer.len());
+					}
+
+					self.governance.titles.remove(hebei_id);
+
+					self.polity_states.insert(
+						yan_id,
+						PolityState {
+							modifiers: vec![TimedModifier::permanent(
+								"Mandate Usurper",
+								Modifier::new()
+									.with(ModifierKind::Morale, ModifierOp::Multiplicative, 1.20),
+							)],
+						},
+					);
+				}
+			}
+			"seed_black_death" => {
+				let marseille = self
+					.world
+					.geo
+					.locations
+					.iter()
+					.find(|(_, loc)| loc.terrain == Terrain::Coast && loc.position.0 > 5.0 && loc.position.1 > 43.0)
+					.map(|(id, _)| id);
+
+				if let Some(loc) = marseille {
+					// Find first registered disease.
+					if let Some((&did, _)) = self.disease_engine.diseases.iter().next() {
+						self.disease_engine.seed_outbreak(loc, did, 0.02);
+						info!("  2% of population initially infected");
+					}
+				}
+			}
+			_ => {
+				info!("  [unknown custom effect: {}]", name);
+			}
 		}
 	}
 
@@ -916,8 +1109,124 @@ fn build_demo() -> GameState {
 	// Initialize authority system.
 	let authority = AuthoritySystem::new();
 
-	// Initialize disease engine (empty — outbreak seeded later in game loop).
-	let disease_engine = DiseaseEngine::new();
+	// Initialize character system.
+	let mut characters = CharacterWorld::new();
+	let capetian = characters.create_dynasty("Capetian");
+	let li_dynasty = characters.create_dynasty("Li (唐)");
+
+	let king_of_france = characters.spawn("Philippe I", fra_locs[0], french, catholic);
+	characters.characters.get_mut(king_of_france).unwrap().dynasty = Some(capetian);
+	characters.characters.get_mut(king_of_france).unwrap().diplomacy = 12.0;
+	characters.characters.get_mut(king_of_france).unwrap().stewardship = 10.0;
+
+	let emperor_of_tang = characters.spawn("李隆基 (Xuanzong)", tang_locs[0], han, buddhist);
+	characters.characters.get_mut(emperor_of_tang).unwrap().dynasty = Some(li_dynasty);
+	characters.characters.get_mut(emperor_of_tang).unwrap().stewardship = 14.0;
+	characters.characters.get_mut(emperor_of_tang).unwrap().learning = 11.0;
+
+	// Wire characters to titles.
+	gov.titles.get_mut(fra_king).unwrap().holder = Some(king_of_france);
+	characters.assign_title(king_of_france, fra_king);
+	gov.titles.get_mut(tang_emperor).unwrap().holder = Some(emperor_of_tang);
+	characters.assign_title(emperor_of_tang, tang_emperor);
+
+	// Initialize religion system.
+	let mut religions = ReligionWorld::new();
+	let christianity_group = religions.create_group("Christianity");
+	let buddhism_group = religions.create_group("Buddhism");
+
+	let catholic_rel = religions.create_religion(
+		"Catholic",
+		christianity_group,
+		Doctrine::new()
+			.with_tag("trinitarian", true)
+			.with_tag("papal_supremacy", true)
+			.with_tag("clerical_celibacy", true)
+			.with_param("orthodoxy", 0.7)
+			.with_param("tolerance", 0.3),
+	);
+
+	let _buddhist_rel = religions.create_religion(
+		"Buddhism",
+		buddhism_group,
+		Doctrine::new()
+			.with_tag("monasticism", true)
+			.with_tag("reincarnation", true)
+			.with_param("orthodoxy", 0.5)
+			.with_param("tolerance", 0.8),
+	);
+
+	// Initialize event engine with demo events.
+	let mut events = EventEngine::new();
+
+	// Register An Lushan rebellion as a data-driven event.
+	events.register(EventDef {
+		name: "An Lushan Rebellion".into(),
+		description: "The Jiedushi of Hebei declares independence!".into(),
+		conditions: vec![
+			Condition::DateAfter(GameDate::new(755, 4, 1)),
+		],
+		effects: vec![
+			Effect::LogMessage("The Jiedushi of Hebei declares independence!".into()),
+			Effect::LogMessage("Great Yan dynasty established!".into()),
+			// Actual polity creation still handled by custom effect in game loop.
+			Effect::Custom("an_lushan_rebellion".into()),
+		],
+		once: true,
+		cooldown_days: 0,
+		priority: 100,
+	});
+
+	// Register Black Death event.
+	events.register(EventDef {
+		name: "Black Death arrives at Marseille".into(),
+		description: "The plague arrives via trade routes.".into(),
+		conditions: vec![
+			Condition::DateAfter(GameDate::new(755, 7, 1)),
+		],
+		effects: vec![
+			Effect::LogMessage("The Black Death arrives at Marseille via trade routes!".into()),
+			Effect::Custom("seed_black_death".into()),
+		],
+		once: true,
+		cooldown_days: 0,
+		priority: 90,
+	});
+
+	// Register a potential emergent rebellion event.
+	// This fires for ANY location with high militancy + low authority.
+	events.register(EventDef {
+		name: "Provincial Rebellion".into(),
+		description: "A province with high unrest and low central authority revolts.".into(),
+		conditions: vec![
+			Condition::DateAfter(GameDate::new(756, 1, 1)),
+			// Custom condition checked by game layer.
+			Condition::Custom("any_province_rebellious".into()),
+		],
+		effects: vec![
+			Effect::LogMessage("A provincial rebellion breaks out!".into()),
+			Effect::Custom("provincial_rebellion".into()),
+		],
+		once: false,
+		cooldown_days: 365,
+		priority: 50,
+	});
+
+	// Initialize disease engine with Black Death definition.
+	let mut disease_engine = DiseaseEngine::new();
+	{
+		let mut disease_ids: slotmap::SlotMap<imperium_core::DiseaseId, ()> = slotmap::SlotMap::with_key();
+		let plague_id = disease_ids.insert(());
+		disease_engine.register_disease(Disease {
+			id: plague_id,
+			name: "Black Death".into(),
+			transmission_rate: 0.15,
+			recovery_rate: 0.04,
+			mortality_rate: 0.01,
+			immunity_duration_months: 36,
+			severity: 0.6,
+		});
+	}
 
 	// Build phase scheduler.
 	let (scheduler, phases) = build_scheduler();
@@ -965,6 +1274,9 @@ fn build_demo() -> GameState {
 		idea_engine,
 		disease_engine,
 		authority,
+		characters,
+		events,
+		religions,
 		scheduler,
 		phases,
 	}
@@ -992,128 +1304,7 @@ fn main() {
 	let mut state = build_demo();
 	state.log_yearly_summary();
 
-	// Register a disease for later outbreak.
-	let plague_id = {
-		let mut diseases: slotmap::SlotMap<imperium_core::DiseaseId, ()> = slotmap::SlotMap::with_key();
-		let id = diseases.insert(());
-		state.disease_engine.register_disease(Disease {
-			id,
-			name: "Black Death".into(),
-			transmission_rate: 0.15,
-			recovery_rate: 0.04,
-			mortality_rate: 0.01,
-			immunity_duration_months: 36,
-			severity: 0.6,
-		});
-		id
-	};
-
-	// Demo event: An Lushan Rebellion (day 100) — jiedushi seizes independence
-	let mut rebellion_done = false;
-	let mut plague_seeded = false;
-
-	for day in 0..cli.days {
-		if day == 100 && !rebellion_done {
-			info!("");
-			info!("══ EVENT: An Lushan Rebellion! ══");
-			info!("  The Jiedushi of Hebei declares independence!");
-
-			// Find the Hebei jiedushi office
-			let hebei_office = state
-				.governance
-				.titles
-				.iter()
-				.find(|(_, o)| o.name == "Jiedushi of Hebei")
-				.map(|(id, _)| id);
-
-			if let Some(hebei_id) = hebei_office {
-				// The jiedushi declares independence — becomes a new polity
-				let old_polity = state.governance.titles[hebei_id].polity;
-
-				// Create new rebel polity
-				let (yan_id, yan_emperor) = state.governance.create_polity(
-					"Great Yan",
-					"YAN",
-					"Emperor of Yan",
-					GovernanceKind::MilitaryGovernor,
-					SuccessionKind::Conquest,
-					state.governance.titles[hebei_id].holder,
-				);
-
-				// Transfer the jiedushi's sub-offices to the new polity
-				let sub_offices: Vec<_> = state.governance.titles[hebei_id].vassals.clone();
-				for sub in sub_offices {
-					state.governance.transfer_vassalage(sub, yan_emperor);
-				}
-
-				// Remove from Tang
-				let tang_sovereign = state.governance.polities[old_polity].sovereign_title;
-				if let Some(tang) = state.governance.titles.get_mut(tang_sovereign) {
-					tang.vassals.retain(|&v| v != hebei_id);
-				}
-
-				// Transfer locations
-				let hebei_circuit = state
-					.governance
-					.titles
-					.get(hebei_id)
-					.map(|o| o.jurisdiction.clone())
-					.unwrap_or_default();
-
-				// Transfer location ownership
-				if let Some(tang_admin) = state.world.admin.get(old_polity) {
-					let mut locs_to_transfer = Vec::new();
-					for &node_id in &hebei_circuit {
-						collect_locations(tang_admin, node_id, &mut locs_to_transfer);
-					}
-					for &loc in &locs_to_transfer {
-						state.world.geo.transfer_ownership(loc, yan_id);
-					}
-					info!("  {} locations transferred to Great Yan", locs_to_transfer.len());
-				}
-
-				// Remove the old jiedushi office (replaced by the emperor office)
-				state.governance.titles.remove(hebei_id);
-
-				state.polity_states.insert(
-					yan_id,
-					PolityState {
-						modifiers: vec![TimedModifier::permanent(
-							"Mandate Usurper",
-							Modifier::new()
-								.with(ModifierKind::Morale, ModifierOp::Multiplicative, 1.20),
-						)],
-					},
-				);
-
-				info!("  Great Yan dynasty established!");
-			}
-			rebellion_done = true;
-			info!("");
-		}
-
-		// Day 200: Black Death arrives at Marseille via trade routes.
-		if day == 200 && !plague_seeded {
-			info!("");
-			info!("══ EVENT: Black Death arrives at Marseille! ══");
-			// Marseille is fra_locs[5], but we don't have that ID here.
-			// Find Marseille by looking at France's locations with Coast terrain.
-			let marseille = state
-				.world
-				.geo
-				.locations
-				.iter()
-				.find(|(_, loc)| loc.terrain == Terrain::Coast && loc.position.0 > 5.0 && loc.position.1 > 43.0)
-				.map(|(id, _)| id);
-
-			if let Some(loc) = marseille {
-				state.disease_engine.seed_outbreak(loc, plague_id, 0.02);
-				info!("  2% of population initially infected");
-			}
-			plague_seeded = true;
-			info!("");
-		}
-
+	for _day in 0..cli.days {
 		state.tick();
 	}
 
