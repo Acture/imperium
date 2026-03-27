@@ -95,6 +95,7 @@ struct Phases {
 	event_evaluation: PhaseId,
 	front_detection: PhaseId,
 	supply_propagation: PhaseId,
+	religion_spread: PhaseId,
 	character_aging: PhaseId,
 	authority_propagation: PhaseId,
 	overlay_rebuild: PhaseId,
@@ -141,7 +142,8 @@ fn build_scheduler() -> (PhaseScheduler, Phases) {
 	let front_detection = s.register("front_detection", MONTHLY, &[]);
 	let supply_propagation = s.register("supply_propagation", MONTHLY, &[]);
 
-	// Monthly: character aging.
+	// Monthly: religion spread + character aging.
+	let religion_spread = s.register("religion_spread", MONTHLY, &[]);
 	let character_aging = s.register("character_aging", MONTHLY, &[]);
 
 	// Yearly.
@@ -169,6 +171,7 @@ fn build_scheduler() -> (PhaseScheduler, Phases) {
 		event_evaluation,
 		front_detection,
 		supply_propagation,
+		religion_spread,
 		character_aging,
 		authority_propagation,
 		overlay_rebuild,
@@ -186,6 +189,8 @@ struct GameEventContext<'a> {
 	pops: &'a PopStorage,
 	authority: &'a AuthoritySystem,
 	governance: &'a GovernanceWorld,
+	disease_engine: &'a imperium_disease::DiseaseEngine,
+	idea_engine: &'a imperium_ideas::IdeaEngine,
 }
 
 impl EventContext for GameEventContext<'_> {
@@ -214,10 +219,45 @@ impl EventContext for GameEventContext<'_> {
 		self.governance.titles.get(title).and_then(|t| t.holder)
 	}
 
-	fn infection_at(&self, _loc: LocationId) -> f32 { 0.0 } // TODO: wire disease
-	fn idea_dimension_at(&self, _loc: LocationId, _dim: usize) -> f32 { 0.0 } // TODO: wire ideas
-	fn religion_at(&self, _loc: LocationId) -> Option<ReligionId> { None } // TODO: wire religion
-	fn evaluate_custom(&self, _name: &str) -> bool { false }
+	fn infection_at(&self, loc: LocationId) -> f32 {
+		self.disease_engine.diseases.keys()
+			.filter_map(|&did| self.disease_engine.get_state(loc, did))
+			.map(|s| s.infected)
+			.sum()
+	}
+
+	fn idea_dimension_at(&self, loc: LocationId, dim: usize) -> f32 {
+		self.idea_engine.location_average(loc, self.pops)
+			.map(|avg| avg.inner.get_by_index(dim))
+			.unwrap_or(0.0)
+	}
+
+	fn religion_at(&self, loc: LocationId) -> Option<ReligionId> {
+		// Dominant religion = religion of largest pop at location.
+		self.pops.pops_at(loc).iter()
+			.max_by_key(|&&imperium_pop::PopIdx(i)| self.pops.size[i as usize])
+			.map(|&imperium_pop::PopIdx(i)| self.pops.religion[i as usize])
+	}
+
+	fn evaluate_custom(&self, name: &str) -> bool {
+		match name {
+			"any_province_rebellious" => {
+				// True if ANY location has high militancy + low authority.
+				self.pops.by_location.keys().any(|&loc| {
+					let avg_militancy = {
+						let pops = self.pops.pops_at(loc);
+						if pops.is_empty() { return false; }
+						pops.iter()
+							.map(|&imperium_pop::PopIdx(i)| self.pops.militancy[i as usize])
+							.sum::<f32>() / pops.len() as f32
+					};
+					let authority = self.authority.get(loc, AuthorityType::Secular);
+					avg_militancy > 0.7 && authority < 0.2
+				})
+			}
+			_ => false,
+		}
+	}
 }
 
 /// Top-level game state.
@@ -467,6 +507,8 @@ impl GameState {
 				pops: &self.pops,
 				authority: &self.authority,
 				governance: &self.governance,
+				disease_engine: &self.disease_engine,
+				idea_engine: &self.idea_engine,
 			};
 			let triggered = self.events.evaluate(&ctx);
 			for (event_id, effects) in triggered {
@@ -479,6 +521,48 @@ impl GameState {
 					self.apply_effect(effect);
 				}
 				info!("");
+			}
+		} else if phase == p.religion_spread {
+			// Simple religion spread: minority pops at a location slowly convert
+			// to the majority religion. Conversion chance ∝ priest ratio.
+			let locs: Vec<LocationId> = self.pops.by_location.keys().copied().collect();
+			for loc in locs {
+				let pop_indices: Vec<(u32, u32, imperium_core::ReligionId)> = self.pops.pops_at(loc)
+					.iter()
+					.map(|&imperium_pop::PopIdx(i)| (i, self.pops.size[i as usize], self.pops.religion[i as usize]))
+					.collect();
+
+				if pop_indices.len() < 2 { continue; }
+
+				// Find dominant religion by total pop.
+				let mut religion_pop: HashMap<imperium_core::ReligionId, u32> = HashMap::new();
+				for &(_, size, rel) in &pop_indices {
+					*religion_pop.entry(rel).or_insert(0) += size;
+				}
+				let dominant = religion_pop.iter()
+					.max_by_key(|(_, size)| **size)
+					.map(|(rel, _)| *rel);
+
+				if let Some(dom_rel) = dominant {
+					// Priest ratio boosts conversion.
+					let priest_pop: f32 = self.pops.pops_at(loc).iter()
+						.filter(|&&imperium_pop::PopIdx(i)| self.pops.job[i as usize] == JobType::Priest)
+						.map(|&imperium_pop::PopIdx(i)| self.pops.size[i as usize] as f32)
+						.sum();
+					let total_pop: f32 = pop_indices.iter().map(|(_, s, _)| *s as f32).sum();
+					let priest_ratio = priest_pop / total_pop.max(1.0);
+					let conversion_chance = 0.001 + priest_ratio * 0.01; // very slow
+
+					for &(i, _, rel) in &pop_indices {
+						if rel != dom_rel {
+							// Small chance to convert.
+							let roll: f32 = ((i as f32 * 0.7 + self.date.day() as f32 * 0.3) % 1.0).abs();
+							if roll < conversion_chance {
+								self.pops.religion[i as usize] = dom_rel;
+							}
+						}
+					}
+				}
 			}
 		} else if phase == p.character_aging {
 			self.characters.monthly_age();
