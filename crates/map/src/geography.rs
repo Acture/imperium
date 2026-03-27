@@ -28,10 +28,6 @@ pub struct Location {
 	pub owner: Option<PolityId>,
 	/// Military controller (may differ from owner during war).
 	pub controller: Option<PolityId>,
-	/// Base economic values.
-	pub base_tax: f32,
-	pub base_production: f32,
-	pub base_manpower: f32,
 }
 
 impl Location {
@@ -41,9 +37,6 @@ impl Location {
 			position,
 			owner: None,
 			controller: None,
-			base_tax: 1.0,
-			base_production: 1.0,
-			base_manpower: 1.0,
 		}
 	}
 
@@ -51,17 +44,6 @@ impl Location {
 		self.owner = Some(owner);
 		self.controller = Some(owner);
 		self
-	}
-
-	pub fn with_dev(mut self, tax: f32, production: f32, manpower: f32) -> Self {
-		self.base_tax = tax;
-		self.base_production = production;
-		self.base_manpower = manpower;
-		self
-	}
-
-	pub fn total_dev(&self) -> f32 {
-		self.base_tax + self.base_production + self.base_manpower
 	}
 }
 

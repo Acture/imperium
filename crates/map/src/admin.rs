@@ -25,7 +25,6 @@ pub enum AdminChildren {
 /// Cached aggregate data, computed from locations.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AdminCached {
-	pub total_dev: f32,
 	pub total_pop: u32,
 	pub location_count: usize,
 	pub dominant_culture: Option<CultureId>,
@@ -237,35 +236,30 @@ impl AdminSystem {
 		// Collect child data first to avoid borrow issues.
 		let child_data = match self.nodes.get(node).map(|n| &n.children) {
 			Some(AdminChildren::Locations(locs)) => {
-				let mut dev = 0.0f32;
 				let mut count = 0usize;
 				let mut controlled = true;
 				for &loc_id in locs {
 					if let Some(loc) = geo.locations.get(loc_id) {
-						dev += loc.total_dev();
 						count += 1;
 						if loc.controller != loc.owner {
 							controlled = false;
 						}
 					}
 				}
-				Some((dev, 0u32, count, controlled))
+				Some((0u32, count, controlled))
 			}
 			Some(AdminChildren::Nodes(kids)) => {
 				let kid_ids: Vec<AdminNodeId> = kids.clone();
-				// Recursively recalculate children first.
 				for &kid in &kid_ids {
 					if self.nodes.get(kid).is_some_and(|n| n.cached.dirty) {
 						self.recalculate_cache(kid, geo);
 					}
 				}
-				let mut dev = 0.0f32;
 				let mut pop = 0u32;
 				let mut count = 0usize;
 				let mut controlled = true;
 				for &kid in &kid_ids {
 					if let Some(n) = self.nodes.get(kid) {
-						dev += n.cached.total_dev;
 						pop += n.cached.total_pop;
 						count += n.cached.location_count;
 						if !n.cached.fully_controlled {
@@ -273,14 +267,13 @@ impl AdminSystem {
 						}
 					}
 				}
-				Some((dev, pop, count, controlled))
+				Some((pop, count, controlled))
 			}
 			None => None,
 		};
 
-		if let Some((dev, pop, count, controlled)) = child_data
+		if let Some((pop, count, controlled)) = child_data
 			&& let Some(n) = self.nodes.get_mut(node) {
-				n.cached.total_dev = dev;
 				n.cached.total_pop = pop;
 				n.cached.location_count = count;
 				n.cached.fully_controlled = controlled;
@@ -401,8 +394,7 @@ mod tests {
 			.map(|i| {
 				geo.create_location(
 					Location::new(Terrain::Plains, (i as f32, 0.0))
-						.with_owner(france)
-						.with_dev(2.0, 3.0, 1.0),
+						.with_owner(france),
 				)
 			})
 			.collect();
@@ -442,7 +434,6 @@ mod tests {
 		admin.recalculate_cache(dept, &geo);
 		let cached = &admin.nodes[dept].cached;
 		assert_eq!(cached.location_count, 3);
-		assert!((cached.total_dev - 18.0).abs() < 0.001); // 3 locs * (2+3+1)
 	}
 
 	#[test]

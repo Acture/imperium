@@ -261,7 +261,7 @@ fn build_demo() -> GameState {
 		(Terrain::Coast, (280.0, 440.0)),    // Marseille
 		(Terrain::Plains, (210.0, 420.0)),   // Avignon
 	].into_iter().map(|(terrain, pos)| {
-		world.geo.create_location(Location::new(terrain, pos).with_owner(france_id).with_dev(3.0, 3.0, 2.0))
+		world.geo.create_location(Location::new(terrain, pos).with_owner(france_id))
 	}).collect();
 
 	// Adjacencies
@@ -340,7 +340,7 @@ fn build_demo() -> GameState {
 		(Terrain::Plains, (620.0, 260.0)),   // Luoyang
 		(Terrain::Hills, (480.0, 330.0)),    // Chengdu
 	].into_iter().map(|(terrain, pos)| {
-		world.geo.create_location(Location::new(terrain, pos).with_owner(tang_id).with_dev(4.0, 3.0, 2.0))
+		world.geo.create_location(Location::new(terrain, pos).with_owner(tang_id))
 	}).collect();
 
 	world.geo.add_adjacency(tang_locs[0], tang_locs[3]);
@@ -848,7 +848,7 @@ impl ImperiumApp {
 		let pop = self.state.pops.population_at(loc_id);
 		ui.label(format!("Population: {}", pop));
 		ui.label(format!("Terrain: {:?}", loc.terrain));
-		ui.label(format!("Dev: {:.1}", loc.total_dev()));
+		ui.label(format!("Terrain: {:?}", loc.terrain));
 
 		if let Some(owner) = loc.owner {
 			if let Some(polity) = self.state.governance.polities.get(owner) {

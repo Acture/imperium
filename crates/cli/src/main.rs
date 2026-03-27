@@ -421,12 +421,6 @@ impl GameState {
 		for (polity_id, polity) in &self.governance.polities {
 			let locs = self.world.geo.locations_owned_by(polity_id);
 			let loc_count = locs.len();
-			let total_dev: f32 = locs
-				.iter()
-				.filter_map(|&id| self.world.geo.locations.get(id))
-				.map(|loc| loc.total_dev())
-				.sum();
-
 			let total_pop: u64 = locs
 				.iter()
 				.map(|&loc| self.pops.population_at(loc))
@@ -442,11 +436,10 @@ impl GameState {
 			let title_count = self.governance.titles_in_polity(polity_id).len();
 
 			info!(
-				"  {} [{}]: {} locs, {:.0} dev, {} pop, {:.1} tax/mo, {} titles ({:?})",
+				"  {} [{}]: {} locs, {} pop, {:.1} tax/mo, {} titles ({:?})",
 				polity.name,
 				polity.tag,
 				loc_count,
-				total_dev,
 				total_pop,
 				tax_rev,
 				title_count,
@@ -645,20 +638,19 @@ fn build_demo() -> GameState {
 
 	// Create French locations
 	let fra_locs: Vec<_> = [
-		(Terrain::Plains, (2.3, 48.9), (5.0, 4.0, 3.0)),  // Paris
-		(Terrain::Plains, (1.9, 47.9), (3.0, 3.0, 2.0)),  // Orléans
-		(Terrain::Plains, (1.1, 49.4), (3.0, 2.0, 2.0)),  // Rouen
-		(Terrain::Coast, (-0.4, 49.2), (2.0, 2.0, 3.0)),  // Caen
-		(Terrain::Hills, (4.8, 45.8), (3.0, 4.0, 2.0)),   // Lyon
-		(Terrain::Coast, (5.4, 43.3), (3.0, 5.0, 2.0)),   // Marseille
-		(Terrain::Plains, (4.8, 43.9), (2.0, 3.0, 1.0)),  // Avignon
+		(Terrain::Plains, (2.3, 48.9)),   // Paris
+		(Terrain::Plains, (1.9, 47.9)),   // Orléans
+		(Terrain::Plains, (1.1, 49.4)),   // Rouen
+		(Terrain::Coast, (-0.4, 49.2)),   // Caen
+		(Terrain::Hills, (4.8, 45.8)),    // Lyon
+		(Terrain::Coast, (5.4, 43.3)),    // Marseille
+		(Terrain::Plains, (4.8, 43.9)),   // Avignon
 	]
 	.into_iter()
-	.map(|(terrain, pos, (t, p, m))| {
+	.map(|(terrain, pos)| {
 		world.geo.create_location(
 			Location::new(terrain, pos)
-				.with_owner(france_id)
-				.with_dev(t, p, m),
+				.with_owner(france_id),
 		)
 	})
 	.collect();
@@ -799,18 +791,17 @@ fn build_demo() -> GameState {
 
 	// Tang locations
 	let tang_locs: Vec<_> = [
-		(Terrain::Plains, (108.9, 34.3), (8.0, 6.0, 4.0)),  // Chang'an
-		(Terrain::Plains, (116.4, 39.9), (4.0, 3.0, 5.0)),  // Youzhou (Beijing)
-		(Terrain::Plains, (114.5, 38.0), (3.0, 3.0, 4.0)),  // Hebei province
-		(Terrain::Plains, (113.3, 34.8), (5.0, 4.0, 3.0)),  // Luoyang
-		(Terrain::Hills, (104.1, 30.6), (3.0, 4.0, 2.0)),   // Chengdu
+		(Terrain::Plains, (108.9, 34.3)),  // Chang'an
+		(Terrain::Plains, (116.4, 39.9)),  // Youzhou (Beijing)
+		(Terrain::Plains, (114.5, 38.0)),  // Hebei province
+		(Terrain::Plains, (113.3, 34.8)),  // Luoyang
+		(Terrain::Hills, (104.1, 30.6)),   // Chengdu
 	]
 	.into_iter()
-	.map(|(terrain, pos, (t, p, m))| {
+	.map(|(terrain, pos)| {
 		world.geo.create_location(
 			Location::new(terrain, pos)
-				.with_owner(tang_id)
-				.with_dev(t, p, m),
+				.with_owner(tang_id),
 		)
 	})
 	.collect();
@@ -1207,14 +1198,14 @@ fn print_admin_tree(
 	match &node.children {
 		imperium_map::AdminChildren::Locations(locs) => {
 			info!(
-				"{}{} [{}]: ({} locations, {:.1} dev)",
-				indent, node.name, tier_name, locs.len(), node.cached.total_dev,
+				"{}{} [{}]: ({} locations, {} pop)",
+				indent, node.name, tier_name, locs.len(), node.cached.total_pop,
 			);
 		}
 		imperium_map::AdminChildren::Nodes(kids) => {
 			info!(
-				"{}{} [{}]: ({} sub-units, {:.1} dev)",
-				indent, node.name, tier_name, kids.len(), node.cached.total_dev,
+				"{}{} [{}]: ({} sub-units, {} pop)",
+				indent, node.name, tier_name, kids.len(), node.cached.total_pop,
 			);
 			for &kid in kids {
 				print_admin_tree(admin, kid, depth + 1);
